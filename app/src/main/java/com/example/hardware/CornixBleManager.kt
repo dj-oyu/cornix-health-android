@@ -10,6 +10,7 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
@@ -19,14 +20,10 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import com.example.model.BleDeviceCandidate
 import com.example.model.BleStatus
-import com.example.model.CORNIX_COLS
-import com.example.model.CORNIX_ENCODER_COUNT
-import com.example.model.CORNIX_LAYER_COUNT
-import com.example.model.CORNIX_ROWS
 import com.example.model.CornixKeymap
-import com.example.model.EncoderMapping
 import com.example.model.TelemetrySnapshot
 import com.example.protocol.CornixProtocol
+import com.example.protocol.KeymapReader
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,7 +49,9 @@ import java.util.Locale
  * Real Android BLE GATT client for Cornix keyboard:
  * - Discovers paired & advertising Cornix BLE devices
  * - Reads & subscribes to Standard BLE Battery Service (0x180F / 0x2A19)
- * - Probes Vial BLE HID Service (0x1812 / 0x2A4D) for live custom telemetry & keymap reads when exposed
+ * - Uses the firmware's app service (health-0.14+) for telemetry, commands & keymap reads.
+ *   The HID service (0x1812) is not an option: Android refuses it to apps without BLUETOOTH_PRIVILEGED.
+ * - Attaches to a bonded Cornix by itself, and again after the link drops
  */
 class CornixBleManager(private val context: Context) {
 
@@ -61,7 +60,8 @@ class CornixBleManager(private val context: Context) {
     private val adapter: BluetoothAdapter? get() = bluetoothManager?.adapter
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val gattTxMutex = Mutex()
+    private val operations = GattOperationQueue()
+    private val requestMutex = Mutex()
 
     private val _bleStatus = MutableStateFlow(BleStatus())
     val bleStatus: StateFlow<BleStatus> = _bleStatus.asStateFlow()
@@ -69,11 +69,24 @@ class CornixBleManager(private val context: Context) {
     private val _telemetry = MutableSharedFlow<TelemetrySnapshot>(replay = 1, extraBufferCapacity = 16)
     val telemetry: SharedFlow<TelemetrySnapshot> = _telemetry.asSharedFlow()
 
+    @Volatile
     private var gatt: BluetoothGatt? = null
-    private var batteryChar: BluetoothGattCharacteristic? = null
-    private var vialNotifyChar: BluetoothGattCharacteristic? = null
-    private var vialWriteChar: BluetoothGattCharacteristic? = null
-    private var pendingVialResponse: CompletableDeferred<ByteArray>? = null
+
+    @Volatile
+    private var requestChar: BluetoothGattCharacteristic? = null
+
+    @Volatile
+    private var pendingRequest: PendingRequest? = null
+
+    @Volatile
+    private var mtu = DEFAULT_MTU
+    private var setupJob: Job? = null
+    private var reconnectJob: Job? = null
+    @Volatile
+    private var disconnectedByUser = false
+
+    /** Devices whose cached service list was already refreshed in this process */
+    private val refreshedDevices = mutableSetOf<String>()
     private var scanStopJob: Job? = null
 
     private val timeFormatter = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
@@ -235,7 +248,21 @@ class CornixBleManager(private val context: Context) {
         }
     }
 
+    /**
+     * Attaches to the bonded Cornix, if there is one and nothing is connected yet.
+     *
+     * A keyboard that is already connected to the phone does not advertise, so scanning can't find it.
+     */
     @SuppressLint("MissingPermission")
+    fun connectBondedCornix() {
+        if (gatt != null || disconnectedByUser || !hasBlePermissions()) return
+        val bt = adapter?.takeIf { it.isEnabled } ?: return
+        val device = runCatching { bt.bondedDevices.orEmpty() }.getOrDefault(emptySet())
+            .firstOrNull { it.name.orEmpty().contains("cornix", ignoreCase = true) }
+            ?: return
+        openGatt(device, waitForDevice = true)
+    }
+
     fun connect(address: String) {
         if (!hasBlePermissions()) {
             _bleStatus.update { it.copy(error = "Bluetooth 接続権限が必要です") }
@@ -243,36 +270,49 @@ class CornixBleManager(private val context: Context) {
         }
         val bt = adapter ?: return
         stopScan()
-        disconnect()
+        disconnectedByUser = false
 
         val device = runCatching { bt.getRemoteDevice(address) }.getOrNull() ?: run {
             _bleStatus.update { it.copy(error = "デバイスアドレスが無効です") }
             return
         }
+        openGatt(device, waitForDevice = false)
+    }
 
-        val name = runCatching { device.name }.getOrNull() ?: "Cornix"
+    /** Disconnects on the user's request; [connectBondedCornix] stays off until they connect again. */
+    fun disconnect() {
+        disconnectedByUser = true
+        closeGatt()
+    }
+
+    /**
+     * @param waitForDevice true waits as long as needed for the device to connect to this phone,
+     * false tries once right away
+     */
+    @SuppressLint("MissingPermission")
+    private fun openGatt(device: BluetoothDevice, waitForDevice: Boolean) {
+        closeGatt()
+        // connectBondedCornix() runs again when the app returns to the foreground
+        if (adapter?.isEnabled != true || !hasBlePermissions()) return
         _bleStatus.update {
             it.copy(
-                isConnecting = true,
-                isConnected = false,
-                deviceName = name,
-                deviceAddress = address,
+                isConnecting = !waitForDevice,
+                isWaitingForDevice = waitForDevice,
+                deviceName = runCatching { device.name }.getOrNull() ?: "Cornix",
+                deviceAddress = device.address,
                 error = null,
             )
         }
-
-        gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        gatt = device.connectGatt(context, waitForDevice, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
     @SuppressLint("MissingPermission")
-    fun disconnect() {
+    private fun closeGatt() {
+        reconnectJob?.cancel()
+        reconnectJob = null
         val current = gatt
         gatt = null
-        batteryChar = null
-        vialNotifyChar = null
-        vialWriteChar = null
-        pendingVialResponse?.cancel()
-        pendingVialResponse = null
+        endSession()
         if (current != null && hasBlePermissions()) {
             runCatching { current.disconnect() }
             runCatching { current.close() }
@@ -280,202 +320,159 @@ class CornixBleManager(private val context: Context) {
         _bleStatus.update {
             it.copy(
                 isConnecting = false,
+                isWaitingForDevice = false,
                 isConnected = false,
-                hasVialGatt = false,
+                hasAppService = false,
             )
         }
     }
 
-    @SuppressLint("MissingPermission")
-    fun refreshBatteryNow() {
-        if (!hasBlePermissions()) return
+    private fun endSession() {
+        setupJob?.cancel()
+        setupJob = null
+        requestChar = null
+        pendingRequest?.reply?.cancel()
+        operations.complete(false)
+        mtu = DEFAULT_MTU
+    }
+
+    fun refreshNow() {
         val g = gatt ?: return
-        val bat = batteryChar
-        if (bat != null) {
-            runCatching { g.readCharacteristic(bat) }
-        }
-        if (vialWriteChar != null && vialNotifyChar != null) {
-            scope.launch {
-                val resp = transactVialOverBle(CornixProtocol.cmdGetHealth())
-                if (resp != null) {
-                    CornixProtocol.parseTelemetryPacket(resp)?.let { _telemetry.emit(it) }
-                }
-            }
+        if (!_bleStatus.value.isConnected) return
+        scope.launch {
+            readBattery(g)
+            if (requestChar != null) sendCommandOverBle(CornixProtocol.cmdGetHealth())
         }
     }
 
-    @SuppressLint("MissingPermission")
     suspend fun readKeymapOverBle(): Result<CornixKeymap> = runCatching {
-        if (gatt == null || vialWriteChar == null || vialNotifyChar == null) {
-            error("BLE Vial サービスが利用できません（USB OTG 接続または .vil 読込をご利用ください）")
+        if (requestChar == null) {
+            error("BLE でのキーマップ読込には health-0.14 以降のファームウェアが必要です")
         }
-
-        val layerResp = transactVialOverBle(CornixProtocol.cmdViaGetLayerCount())
-            ?: error("BLE 経由でのレイヤー数取得がタイムアウトしました")
-        val layerCount = (layerResp[1].toInt() and 0xFF).coerceIn(1, CORNIX_LAYER_COUNT)
-
-        val totalBytes = layerCount * CORNIX_ROWS * CORNIX_COLS * 2
-        val raw = ByteArray(totalBytes)
-        var offset = 0
-        while (offset < totalBytes) {
-            val chunk = minOf(28, totalBytes - offset)
-            val resp = transactVialOverBle(CornixProtocol.cmdViaGetKeymapBuffer(offset, chunk))
-                ?: error("BLE 経由でのキーマップ読込に失敗しました (offset=$offset)")
-            System.arraycopy(resp, 4, raw, offset, chunk)
-            offset += chunk
+        KeymapReader.read("Cornix 実機 (BLE)") { packet ->
+            exchange(packet).reply ?: error("BLE 経由でのキーマップ読込に失敗しました")
         }
-
-        val layers = List(CORNIX_LAYER_COUNT) { l ->
-            List(CORNIX_ROWS) { r ->
-                List(CORNIX_COLS) { c ->
-                    if (l >= layerCount) {
-                        0x0001
-                    } else {
-                        val idx = ((l * CORNIX_ROWS + r) * CORNIX_COLS + c) * 2
-                        ((raw[idx].toInt() and 0xFF) shl 8) or (raw[idx + 1].toInt() and 0xFF)
-                    }
-                }
-            }
-        }
-
-        val encoders = List(CORNIX_LAYER_COUNT) { l ->
-            List(CORNIX_ENCODER_COUNT) { encIdx ->
-                val resp = transactVialOverBle(CornixProtocol.cmdVialGetEncoder(l, encIdx))
-                if (resp != null && resp.size >= 4) {
-                    EncoderMapping(
-                        ccw = ((resp[0].toInt() and 0xFF) shl 8) or (resp[1].toInt() and 0xFF),
-                        cw = ((resp[2].toInt() and 0xFF) shl 8) or (resp[3].toInt() and 0xFF),
-                    )
-                } else {
-                    EncoderMapping()
-                }
-            }
-        }
-
-        CornixKeymap(
-            sourceLabel = "Cornix 実機 (BLE Vial)",
-            layers = layers,
-            encoders = encoders,
-            updatedAtMillis = System.currentTimeMillis(),
-        )
     }
 
-    @SuppressLint("MissingPermission")
+    /** @return true once the keyboard received the command. Switching the output may drop the link before it replies. */
     suspend fun sendCommandOverBle(packet: ByteArray): Boolean {
-        val resp = transactVialOverBle(packet) ?: return false
-        CornixProtocol.parseTelemetryPacket(resp)?.let { _telemetry.emit(it) }
-        return true
+        val result = exchange(packet)
+        result.reply?.let(CornixProtocol::parseTelemetryPacket)?.let { _telemetry.emit(it) }
+        return result.written
     }
 
-    @SuppressLint("MissingPermission")
-    private suspend fun transactVialOverBle(packet: ByteArray): ByteArray? = gattTxMutex.withLock {
-        val g = gatt ?: return@withLock null
-        val writeChar = vialWriteChar ?: return@withLock null
-        if (!hasBlePermissions()) return@withLock null
+    private class PendingRequest(val packet: ByteArray) {
+        val reply = CompletableDeferred<ByteArray>()
+    }
 
-        val deferred = CompletableDeferred<ByteArray>()
-        pendingVialResponse = deferred
+    private class ExchangeResult(val written: Boolean, val reply: ByteArray?)
 
-        val writeOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeCharacteristic(
-                writeChar,
-                packet,
-                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE,
-            ) == BluetoothGatt.GATT_SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            writeChar.value = packet
-            @Suppress("DEPRECATION")
-            writeChar.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-            @Suppress("DEPRECATION")
-            g.writeCharacteristic(writeChar)
+    private suspend fun exchange(packet: ByteArray): ExchangeResult = requestMutex.withLock {
+        val g = gatt
+        val char = requestChar
+        if (g == null || char == null) return@withLock ExchangeResult(written = false, reply = null)
+
+        val request = PendingRequest(packet)
+        pendingRequest = request
+        try {
+            if (!operations.run { writeCharacteristic(g, char, packet) }) {
+                return@withLock ExchangeResult(written = false, reply = null)
+            }
+            val reply = withTimeoutOrNull(REPLY_TIMEOUT_MS) {
+                // A dropped link cancels only the reply, not the caller
+                runCatching { request.reply.await() }.getOrNull()
+            }
+            ExchangeResult(written = true, reply = reply)
+        } finally {
+            pendingRequest = null
         }
-        if (!writeOk) {
-            pendingVialResponse = null
-            return@withLock null
+    }
+
+    /** Subscribes to everything the connected keyboard offers. */
+    private suspend fun setUpSession(g: BluetoothGatt) {
+        if (!operations.run { discoverServices(g) }) {
+            _bleStatus.update { it.copy(error = "GATT サービスを検出できませんでした") }
+            return
         }
 
-        val result = withTimeoutOrNull(1_500L) { deferred.await() }
-        if (pendingVialResponse === deferred) pendingVialResponse = null
-        result
+        // Android caches the services of bonded devices, so after a firmware update it still shows the old list
+        if (g.getService(CornixProtocol.UUID_APP_SERVICE) == null &&
+            refreshedDevices.add(g.device.address) &&
+            refreshServiceCache(g)
+        ) {
+            delay(CACHE_REFRESH_DELAY_MS)
+            operations.run { discoverServices(g) }
+        }
+
+        batteryChar(g)?.let { subscribe(g, it) }
+        readBattery(g)
+
+        val service = g.getService(CornixProtocol.UUID_APP_SERVICE) ?: return
+        val telemetryChar = service.getCharacteristic(CornixProtocol.UUID_APP_TELEMETRY_CHAR)
+        val responseChar = service.getCharacteristic(CornixProtocol.UUID_APP_RESPONSE_CHAR)
+        val writeChar = service.getCharacteristic(CornixProtocol.UUID_APP_REQUEST_CHAR)
+        if (telemetryChar == null || responseChar == null || writeChar == null) return
+
+        operations.run { requestMtu(g) }
+        if (mtu < CornixProtocol.APP_MIN_MTU || !subscribe(g, telemetryChar) || !subscribe(g, responseChar)) {
+            _bleStatus.update { it.copy(error = "アプリ用の BLE 通信を開始できませんでした (MTU=$mtu)") }
+            return
+        }
+
+        requestChar = writeChar
+        _bleStatus.update { it.copy(hasAppService = true) }
+        sendCommandOverBle(CornixProtocol.cmdGetHealth())
+    }
+
+    private fun batteryChar(g: BluetoothGatt): BluetoothGattCharacteristic? =
+        g.getService(CornixProtocol.UUID_BATTERY_SERVICE)
+            ?.getCharacteristic(CornixProtocol.UUID_BATTERY_LEVEL_CHAR)
+
+    private suspend fun readBattery(g: BluetoothGatt) {
+        val char = batteryChar(g) ?: return
+        operations.run { readCharacteristic(g, char) }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
-        @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (isStale(g)) return
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 _bleStatus.update {
                     it.copy(
                         isConnecting = false,
+                        isWaitingForDevice = false,
                         isConnected = true,
                         error = null,
                     )
                 }
-                g.discoverServices()
+                setupJob?.cancel()
+                setupJob = scope.launch { setUpSession(g) }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                batteryChar = null
-                vialNotifyChar = null
-                vialWriteChar = null
-                _bleStatus.update {
-                    it.copy(
-                        isConnecting = false,
-                        isConnected = false,
-                        hasVialGatt = false,
-                        error = if (status != BluetoothGatt.GATT_SUCCESS) "BLE 切断 (status=$status)" else null,
-                    )
+                closeGatt()
+                reconnectJob = scope.launch {
+                    delay(RECONNECT_DELAY_MS)
+                    openGatt(g.device, waitForDevice = true)
                 }
             }
         }
 
-        @SuppressLint("MissingPermission")
-        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                _bleStatus.update { it.copy(error = "GATT サービス検出失敗 ($status)") }
-                return
-            }
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = completeOperation(g, status)
 
-            // 1. Standard Battery Service (0x180F -> 0x2A19)
-            val batService = g.getService(CornixProtocol.UUID_BATTERY_SERVICE)
-            val batLevel = batService?.getCharacteristic(CornixProtocol.UUID_BATTERY_LEVEL_CHAR)
-            batteryChar = batLevel
-
-            // 2. Discover Vial HID Service (0x1812 with both notify & write 0x2A4D characteristics)
-            val hidServices = g.services.filter { it.uuid == CornixProtocol.UUID_HID_SERVICE }
-            for (svc in hidServices) {
-                val reports = svc.characteristics.filter { it.uuid == CornixProtocol.UUID_HID_REPORT_CHAR }
-                val notifyC = reports.firstOrNull {
-                    (it.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
-                }
-                val writeC = reports.firstOrNull {
-                    (it.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or
-                        BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0
-                }
-                // VialService has exactly 2 report characteristics (input notify + output write)
-                if (reports.size == 2 && notifyC != null && writeC != null) {
-                    vialNotifyChar = notifyC
-                    vialWriteChar = writeC
-                }
-            }
-
-            _bleStatus.update { it.copy(hasVialGatt = vialNotifyChar != null && vialWriteChar != null) }
-
-            scope.launch {
-                if (batLevel != null) {
-                    enableNotification(g, batLevel)
-                    delay(250)
-                    runCatching { g.readCharacteristic(batLevel) }
-                }
-                vialNotifyChar?.let { vChar ->
-                    delay(250)
-                    enableNotification(g, vChar)
-                    delay(250)
-                    val snapBytes = transactVialOverBle(CornixProtocol.cmdGetHealth())
-                    if (snapBytes != null) {
-                        CornixProtocol.parseTelemetryPacket(snapBytes)?.let { _telemetry.emit(it) }
-                    }
-                }
-            }
+        override fun onMtuChanged(g: BluetoothGatt, newMtu: Int, status: Int) {
+            if (isStale(g)) return
+            // Also called when the system changes the MTU on its own
+            if (status == BluetoothGatt.GATT_SUCCESS) mtu = newMtu
+            operations.complete(status == BluetoothGatt.GATT_SUCCESS)
         }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) =
+            completeOperation(g, status)
+
+        override fun onCharacteristicWrite(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int,
+        ) = completeOperation(g, status)
 
         @Deprecated("Deprecated in Android 13")
         override fun onCharacteristicRead(
@@ -483,30 +480,31 @@ class CornixBleManager(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                @Suppress("DEPRECATION")
-                handleCharacteristicData(characteristic, characteristic.value ?: ByteArray(0))
-            }
-        }
-
-        override fun onCharacteristicRead(
-            g: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-            value: ByteArray,
-            status: Int,
-        ) {
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                handleCharacteristicData(characteristic, value)
-            }
-        }
-
-        @Deprecated("Deprecated in Android 13")
-        override fun onCharacteristicChanged(
-            g: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-        ) {
+            // Android 13+ calls the overload with the value instead
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
             @Suppress("DEPRECATION")
-            handleCharacteristicData(characteristic, characteristic.value ?: ByteArray(0))
+            onCharacteristicRead(g, characteristic, characteristic.value ?: ByteArray(0), status)
+        }
+
+        override fun onCharacteristicRead(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+            status: Int,
+        ) {
+            if (isStale(g)) return
+            if (status == BluetoothGatt.GATT_SUCCESS) handleCharacteristicData(characteristic, value)
+            operations.complete(status == BluetoothGatt.GATT_SUCCESS)
+        }
+
+        @Deprecated("Deprecated in Android 13")
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+            @Suppress("DEPRECATION")
+            onCharacteristicChanged(g, characteristic, characteristic.value ?: ByteArray(0))
         }
 
         override fun onCharacteristicChanged(
@@ -514,8 +512,15 @@ class CornixBleManager(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
-            handleCharacteristicData(characteristic, value)
+            if (!isStale(g)) handleCharacteristicData(characteristic, value)
         }
+
+        private fun completeOperation(g: BluetoothGatt, status: Int) {
+            if (!isStale(g)) operations.complete(status == BluetoothGatt.GATT_SUCCESS)
+        }
+
+        /** The first callback can arrive before connectGatt() returns, while [gatt] is still null. */
+        private fun isStale(g: BluetoothGatt): Boolean = disconnectedByUser || gatt.let { it != null && it !== g }
     }
 
     private fun handleCharacteristicData(
@@ -532,27 +537,72 @@ class CornixBleManager(private val context: Context) {
                     )
                 }
             }
-            CornixProtocol.UUID_HID_REPORT_CHAR -> {
-                pendingVialResponse?.complete(value)
-                CornixProtocol.parseTelemetryPacket(value)?.let { snap ->
-                    scope.launch { _telemetry.emit(snap) }
-                }
-            }
+            CornixProtocol.UUID_APP_TELEMETRY_CHAR ->
+                CornixProtocol.parseTelemetryPacket(value)?.let { _telemetry.tryEmit(it) }
+            CornixProtocol.UUID_APP_RESPONSE_CHAR ->
+                pendingRequest?.takeIf { CornixProtocol.isReplyTo(it.packet, value) }?.reply?.complete(value)
         }
     }
 
+    // Thin wrappers over the GATT API. Each returns whether the operation started; a permission revoked
+    // while connected makes them fail instead of crashing.
+
     @SuppressLint("MissingPermission")
-    private fun enableNotification(g: BluetoothGatt, char: BluetoothGattCharacteristic) {
-        if (!hasBlePermissions()) return
-        g.setCharacteristicNotification(char, true)
-        val cccd = char.getDescriptor(CornixProtocol.UUID_CCCD) ?: return
+    private fun discoverServices(g: BluetoothGatt): Boolean =
+        runCatching { g.discoverServices() }.getOrDefault(false)
+
+    @SuppressLint("MissingPermission")
+    private fun requestMtu(g: BluetoothGatt): Boolean =
+        runCatching { g.requestMtu(REQUESTED_MTU) }.getOrDefault(false)
+
+    @SuppressLint("MissingPermission")
+    private fun readCharacteristic(g: BluetoothGatt, char: BluetoothGattCharacteristic): Boolean =
+        runCatching { g.readCharacteristic(char) }.getOrDefault(false)
+
+    @SuppressLint("MissingPermission")
+    private fun writeCharacteristic(
+        g: BluetoothGatt,
+        char: BluetoothGattCharacteristic,
+        packet: ByteArray,
+    ): Boolean = runCatching {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            runCatching { g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) }
+            g.writeCharacteristic(char, packet, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) ==
+                BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            char.value = packet
+            char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            @Suppress("DEPRECATION")
+            g.writeCharacteristic(char)
+        }
+    }.getOrDefault(false)
+
+    private suspend fun subscribe(g: BluetoothGatt, char: BluetoothGattCharacteristic): Boolean =
+        operations.run { writeCccd(g, char) }
+
+    @SuppressLint("MissingPermission")
+    private fun writeCccd(g: BluetoothGatt, char: BluetoothGattCharacteristic): Boolean = runCatching {
+        val cccd = char.getDescriptor(CornixProtocol.UUID_CCCD) ?: return false
+        if (!g.setCharacteristicNotification(char, true)) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
         } else {
             @Suppress("DEPRECATION")
             cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             @Suppress("DEPRECATION")
-            runCatching { g.writeDescriptor(cccd) }
+            g.writeDescriptor(cccd)
         }
+    }.getOrDefault(false)
+
+    /** BluetoothGatt.refresh() is not public. Without it the user has to pair the keyboard again. */
+    private fun refreshServiceCache(g: BluetoothGatt): Boolean =
+        runCatching { g.javaClass.getMethod("refresh").invoke(g) as Boolean }.getOrDefault(false)
+
+    private companion object {
+        const val DEFAULT_MTU = 23
+        const val REQUESTED_MTU = 247
+        const val REPLY_TIMEOUT_MS = 1_500L
+        const val CACHE_REFRESH_DELAY_MS = 600L
+        const val RECONNECT_DELAY_MS = 1_000L
     }
 }

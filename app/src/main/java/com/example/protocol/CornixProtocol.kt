@@ -4,12 +4,13 @@ import com.example.model.TelemetrySnapshot
 import java.util.UUID
 
 /**
- * Protocol definitions verified against Cornix custom RMK firmware (`health-0.10` / `V1.12`):
+ * Protocol definitions verified against Cornix custom RMK firmware (`health-0.14` / `V1.12`):
  * - USB VID 0xE118, PID 0x0001
  * - Telemetry Raw HID interface: Usage Page 0xFF61, Usage 0x61 (32-byte reports)
  * - Vial Raw HID interface: Usage Page 0xFF60, Usage 0x61 (32-byte reports)
  * - BLE Battery Service 0x180F / Battery Level 0x2A19
- * - BLE HID Service 0x1812 / Vial Report 0x2A4D
+ * - BLE app service 7d0a5c10-... (health-0.14+). It carries the same 32-byte packets as USB, because
+ *   Android keeps the HID service (0x1812) to itself.
  */
 object CornixProtocol {
     const val CORNIX_VID = 0xE118
@@ -49,10 +50,16 @@ object CornixProtocol {
     val UUID_BATTERY_SERVICE: UUID = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb")
     val UUID_BATTERY_LEVEL_CHAR: UUID = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb")
     val UUID_HID_SERVICE: UUID = UUID.fromString("00001812-0000-1000-8000-00805f9b34fb")
-    val UUID_HID_REPORT_MAP_CHAR: UUID = UUID.fromString("00002a4b-0000-1000-8000-00805f9b34fb")
-    val UUID_HID_REPORT_CHAR: UUID = UUID.fromString("00002a4d-0000-1000-8000-00805f9b34fb")
     val UUID_CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-    val UUID_REPORT_REF_DESC: UUID = UUID.fromString("00002908-0000-1000-8000-00805f9b34fb")
+
+    // Companion app service (firmware/vendor/rmk/src/ble/app_service.rs)
+    val UUID_APP_SERVICE: UUID = UUID.fromString("7d0a5c10-3f5b-4c1e-9a52-c0a41f0e5a01")
+    val UUID_APP_TELEMETRY_CHAR: UUID = UUID.fromString("7d0a5c11-3f5b-4c1e-9a52-c0a41f0e5a01")
+    val UUID_APP_RESPONSE_CHAR: UUID = UUID.fromString("7d0a5c12-3f5b-4c1e-9a52-c0a41f0e5a01")
+    val UUID_APP_REQUEST_CHAR: UUID = UUID.fromString("7d0a5c13-3f5b-4c1e-9a52-c0a41f0e5a01")
+
+    /** ATT MTU needed for a 32-byte notification (3-byte header). */
+    const val APP_MIN_MTU = REPORT_SIZE + 3
 
     fun buildPacket(vararg payload: Int): ByteArray {
         val out = ByteArray(REPORT_SIZE)
@@ -112,6 +119,21 @@ object CornixProtocol {
         VIAL_DYN_COMBO_GET,
         index and 0xFF,
     )
+
+    /**
+     * Whether [reply] can answer [request], to skip replies that arrive after their request timed out.
+     * Vial (0xFE) replies overwrite the header, so those always match.
+     */
+    fun isReplyTo(request: ByteArray, reply: ByteArray): Boolean {
+        if (reply.size != REPORT_SIZE) return false
+        val headerSize = when (request[0].toInt() and 0xFF) {
+            VIA_VIAL_PREFIX -> 0
+            HEALTH_MAGIC -> 2
+            VIA_DYNAMIC_KEYMAP_GET_BUFFER -> 4
+            else -> 1
+        }
+        return (0 until headerSize).all { request[it] == reply[it] }
+    }
 
     fun parseTelemetryPacket(raw: ByteArray, length: Int = raw.size): TelemetrySnapshot? {
         val offset = when {
