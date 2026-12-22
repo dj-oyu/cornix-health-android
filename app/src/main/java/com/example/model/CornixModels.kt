@@ -53,12 +53,15 @@ data class BleStatus(
     val isBluetoothEnabled: Boolean = false,
     val isScanning: Boolean = false,
     val isConnecting: Boolean = false,
+    /** Attaches as soon as the paired keyboard connects to this phone */
+    val isWaitingForDevice: Boolean = false,
     val isConnected: Boolean = false,
     val deviceName: String? = null,
     val deviceAddress: String? = null,
     val batteryPercent: Int? = null,
     val batteryUpdatedAt: String? = null,
-    val hasVialGatt: Boolean = false,
+    /** The firmware's app service (health-0.14+) is subscribed and ready */
+    val hasAppService: Boolean = false,
     val discoveredDevices: List<BleDeviceCandidate> = emptyList(),
     val error: String? = null,
 )

@@ -137,7 +137,7 @@ fun BatteryDashboardScreen(
                         )
                         val subtitle = when {
                             t != null -> "カスタムFW proto v${t.protocolVersion} / リアルタイム Push (${state.lastCheckedAt})"
-                            state.bleStatus.isConnected -> "BLE Battery Service 監視中 (${state.lastCheckedAt})"
+                            state.bleStatus.isConnected -> "BLE 接続中・左の残量のみ (${state.lastCheckedAt})"
                             state.usbStatus.isAttached -> "USB OTG 検出済み (${state.lastCheckedAt})"
                             else -> "USB OTG または BLE で Cornix に接続してください"
                         }
@@ -271,7 +271,7 @@ fun BatteryDashboardScreen(
                 val leftLine1 = t?.leftBatMv?.let { String.format(Locale.US, "%.2f V", it / 1000f) }
                     ?: if (state.bleStatus.isConnected) "BLE Battery Service" else "電圧データ待ち"
                 val leftLine2 = when {
-                    t?.leftBatPct != null -> "リアルタイム (USB HID)"
+                    t?.leftBatPct != null -> if (state.usbStatus.isHealthConnected) "リアルタイム (USB HID)" else "リアルタイム (BLE)"
                     state.bleStatus.isConnected && state.bleStatus.batteryPercent != null ->
                         "BLE 取得 (${state.bleStatus.batteryUpdatedAt ?: "--"})"
                     else -> "USB または BLE で接続"
@@ -286,7 +286,8 @@ fun BatteryDashboardScreen(
                 val rightLine2 = when {
                     t?.rightBatPct != null -> "リアルタイム (BLE Split)"
                     t?.splitConnected == true -> "L↔R 接続済み"
-                    else -> "USB HID / health-0.2+ 対応"
+                    state.bleStatus.isConnected -> "BLE は health-0.14 以降で対応"
+                    else -> "USB または BLE で接続"
                 }
 
                 Row(
@@ -526,7 +527,7 @@ private fun ConnectionOverviewCard(
         val splitText = when {
             t?.splitConnected == true -> "L↔R 接続中"
             t != null -> "L↔R 切断"
-            state.bleStatus.hasVialGatt -> "Vial GATT 可"
+            state.bleStatus.isConnected -> "左の残量のみ（FW 0.14 未満）"
             else -> "Battery Service"
         }
         StatusPillCard(
@@ -535,6 +536,7 @@ private fun ConnectionOverviewCard(
                 t?.bleHostConnected == true -> "BLE 接続中"
                 state.bleStatus.isConnected -> "接続中"
                 state.bleStatus.isConnecting -> "接続中..."
+                state.bleStatus.isWaitingForDevice -> "接続待ち"
                 t?.connMode == 1 -> "アドバタイズ中"
                 else -> "未接続"
             },
@@ -997,7 +999,7 @@ private fun DiagnosticsFooter(state: CornixUiState) {
                 )
             } else {
                 Text(
-                    text = "Cornix (RMK / nRF52840) — USB OTG で左右個別残量・0ms レイヤー監視、BLE で残量監視に対応",
+                    text = "Cornix (RMK / nRF52840) — USB OTG と BLE (health-0.14 以降) で左右の残量とレイヤーを監視",
                     style = MaterialTheme.typography.bodySmall,
                     color = CornixColors.Muted,
                 )

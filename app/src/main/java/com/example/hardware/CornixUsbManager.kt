@@ -13,17 +13,11 @@ import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
 import androidx.core.content.ContextCompat
-import com.example.model.CORNIX_COLS
-import com.example.model.CORNIX_ENCODER_COUNT
-import com.example.model.CORNIX_LAYER_COUNT
-import com.example.model.CORNIX_ROWS
-import com.example.model.ComboEntry
 import com.example.model.CornixKeymap
-import com.example.model.EncoderMapping
-import com.example.model.TapDanceEntry
 import com.example.model.TelemetrySnapshot
 import com.example.model.UsbStatus
 import com.example.protocol.CornixProtocol
+import com.example.protocol.KeymapReader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -358,92 +352,7 @@ class CornixUsbManager(private val context: Context) {
                         return resp
                     }
 
-                    val layerCountResp = transact(CornixProtocol.cmdViaGetLayerCount())
-                    val layerCount = (layerCountResp[1].toInt() and 0xFF).coerceIn(1, CORNIX_LAYER_COUNT)
-
-                    val totalKeys = layerCount * CORNIX_ROWS * CORNIX_COLS
-                    val totalBytes = totalKeys * 2
-                    val rawKeymap = ByteArray(totalBytes)
-                    var offset = 0
-                    while (offset < totalBytes) {
-                        val chunk = minOf(28, totalBytes - offset)
-                        val resp = transact(CornixProtocol.cmdViaGetKeymapBuffer(offset, chunk))
-                        System.arraycopy(resp, 4, rawKeymap, offset, chunk)
-                        offset += chunk
-                    }
-
-                    val layers = List(CORNIX_LAYER_COUNT) { l ->
-                        List(CORNIX_ROWS) { r ->
-                            List(CORNIX_COLS) { c ->
-                                if (l >= layerCount) {
-                                    0x0001
-                                } else {
-                                    val idx = ((l * CORNIX_ROWS + r) * CORNIX_COLS + c) * 2
-                                    val hi = rawKeymap[idx].toInt() and 0xFF
-                                    val lo = rawKeymap[idx + 1].toInt() and 0xFF
-                                    (hi shl 8) or lo
-                                }
-                            }
-                        }
-                    }
-
-                    // Encoders (2 encoders x layers)
-                    val encoders = List(CORNIX_LAYER_COUNT) { l ->
-                        List(CORNIX_ENCODER_COUNT) { encIdx ->
-                            if (l >= layerCount) {
-                                EncoderMapping()
-                            } else {
-                                val resp = transact(CornixProtocol.cmdVialGetEncoder(l, encIdx))
-                                val ccw = ((resp[0].toInt() and 0xFF) shl 8) or (resp[1].toInt() and 0xFF)
-                                val cw = ((resp[2].toInt() and 0xFF) shl 8) or (resp[3].toInt() and 0xFF)
-                                EncoderMapping(ccw = ccw, cw = cw)
-                            }
-                        }
-                    }
-
-                    // Tap Dance & Combos via Vial dynamic entry op
-                    val countsResp = transact(CornixProtocol.cmdVialGetDynamicCounts())
-                    val tdCount = (countsResp[0].toInt() and 0xFF).coerceAtMost(32)
-                    val comboCount = (countsResp[1].toInt() and 0xFF).coerceAtMost(32)
-
-                    val tapDances = mutableListOf<TapDanceEntry>()
-                    for (i in 0 until tdCount) {
-                        val resp = transact(CornixProtocol.cmdVialGetTapDance(i))
-                        if (resp[0].toInt() == 0) {
-                            val onTap = u16Le(resp, 1)
-                            val onHold = u16Le(resp, 3)
-                            val onDouble = u16Le(resp, 5)
-                            val onTapHold = u16Le(resp, 7)
-                            val term = u16Le(resp, 9)
-                            if (onTap != 0 || onHold != 0 || onDouble != 0 || onTapHold != 0) {
-                                tapDances += TapDanceEntry(i, onTap, onHold, onDouble, onTapHold, term)
-                            }
-                        }
-                    }
-
-                    val combos = mutableListOf<ComboEntry>()
-                    for (i in 0 until comboCount) {
-                        val resp = transact(CornixProtocol.cmdVialGetCombo(i))
-                        if (resp[0].toInt() == 0) {
-                            val triggers = (0 until 4).mapNotNull { k ->
-                                val kc = u16Le(resp, 1 + k * 2)
-                                if (kc != 0) kc else null
-                            }
-                            val output = u16Le(resp, 9)
-                            if (triggers.isNotEmpty() && output != 0) {
-                                combos += ComboEntry(i, triggers, output)
-                            }
-                        }
-                    }
-
-                    CornixKeymap(
-                        sourceLabel = "Cornix 実機 (USB Vial)",
-                        layers = layers,
-                        encoders = encoders,
-                        tapDances = tapDances,
-                        combos = combos,
-                        updatedAtMillis = System.currentTimeMillis(),
-                    )
+                    KeymapReader.read("Cornix 実機 (USB Vial)") { transact(it) }
                 } finally {
                     conn.releaseInterface(ep.usbInterface)
                 }
@@ -477,9 +386,6 @@ class CornixUsbManager(private val context: Context) {
         )
         return if (len > 0) buf.copyOf(len) else null
     }
-
-    private fun u16Le(buf: ByteArray, offset: Int): Int =
-        (buf[offset].toInt() and 0xFF) or ((buf[offset + 1].toInt() and 0xFF) shl 8)
 
     private fun isCornixDevice(device: UsbDevice): Boolean =
         device.vendorId == CornixProtocol.CORNIX_VID && device.productId == CornixProtocol.CORNIX_PID

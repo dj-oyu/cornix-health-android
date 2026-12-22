@@ -52,10 +52,10 @@ data class CornixUiState(
         get() = telemetry?.rightBatPct
 
     val canSendHardwareCommands: Boolean
-        get() = usbStatus.isHealthConnected || bleStatus.hasVialGatt
+        get() = usbStatus.isHealthConnected || bleStatus.hasAppService
 
     val canReadLiveKeymap: Boolean
-        get() = usbStatus.isVialAvailable || bleStatus.hasVialGatt
+        get() = usbStatus.isVialAvailable || bleStatus.hasAppService
 }
 
 class CornixViewModel(application: Application) : AndroidViewModel(application) {
@@ -71,7 +71,7 @@ class CornixViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         usbManager.start()
-        bleManager.refreshBondedDevices()
+        connectBondedBle()
 
         viewModelScope.launch {
             val savedKeymap = settingsRepo.loadSavedKeymap()
@@ -90,7 +90,7 @@ class CornixViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { state ->
                     state.copy(
                         usbStatus = usb,
-                        telemetry = if (!usb.isHealthConnected && !state.bleStatus.hasVialGatt) null else state.telemetry,
+                        telemetry = if (!usb.isHealthConnected && !state.bleStatus.hasAppService) null else state.telemetry,
                         lastCheckedAt = nowText(),
                     )
                 }
@@ -102,7 +102,13 @@ class CornixViewModel(application: Application) : AndroidViewModel(application) 
 
         viewModelScope.launch {
             bleManager.bleStatus.collectLatest { ble ->
-                _uiState.update { it.copy(bleStatus = ble, lastCheckedAt = nowText()) }
+                _uiState.update { state ->
+                    state.copy(
+                        bleStatus = ble,
+                        telemetry = if (!state.usbStatus.isHealthConnected && !ble.hasAppService) null else state.telemetry,
+                        lastCheckedAt = nowText(),
+                    )
+                }
                 evaluateLowBattery()
             }
         }
@@ -138,9 +144,15 @@ class CornixViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshAll() {
         usbManager.scanAndConnect(requestPermissionIfNeeded = true)
-        bleManager.refreshBondedDevices()
-        bleManager.refreshBatteryNow()
+        connectBondedBle()
+        bleManager.refreshNow()
         _uiState.update { it.copy(lastCheckedAt = nowText()) }
+    }
+
+    /** Shows the paired keyboard without asking the user to pick it. Does nothing without BLE permission. */
+    fun connectBondedBle() {
+        bleManager.refreshBondedDevices()
+        bleManager.connectBondedCornix()
     }
 
     fun connectUsb() {
@@ -204,9 +216,9 @@ class CornixViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(isLoadingKeymap = true, statusNotice = "実機からキーマップを読込中...") }
             val result = when {
                 _uiState.value.usbStatus.isVialAvailable -> usbManager.readKeymapOverVial()
-                _uiState.value.bleStatus.hasVialGatt -> bleManager.readKeymapOverBle()
+                _uiState.value.bleStatus.hasAppService -> bleManager.readKeymapOverBle()
                 else -> Result.failure(
-                    IllegalStateException("Cornix (USB OTG または BLE Vial) が未接続です。.vil ファイル読込も利用できます"),
+                    IllegalStateException("Cornix が未接続です。BLE での読込には health-0.14 以降のファームウェアが必要です。.vil ファイル読込も利用できます"),
                 )
             }
             result.onSuccess { km ->
@@ -355,7 +367,7 @@ class CornixViewModel(application: Application) : AndroidViewModel(application) 
     private fun dispatchHardwarePacket(packet: ByteArray) {
         if (_uiState.value.usbStatus.isHealthConnected) {
             usbManager.sendCommand(packet)
-        } else if (_uiState.value.bleStatus.hasVialGatt) {
+        } else if (_uiState.value.bleStatus.hasAppService) {
             viewModelScope.launch {
                 val ok = bleManager.sendCommandOverBle(packet)
                 if (!ok) {
@@ -363,7 +375,7 @@ class CornixViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         } else {
-            _uiState.update { it.copy(statusNotice = "キーボードに USB OTG または BLE Vial で接続すると送信できます") }
+            _uiState.update { it.copy(statusNotice = "USB OTG または BLE (health-0.14 以降) で接続すると送信できます") }
         }
     }
 

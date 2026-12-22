@@ -51,6 +51,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.CornixViewModel
 import com.example.ui.screens.BatteryDashboardScreen
@@ -110,6 +111,26 @@ private fun CornixAppShell(viewModel: CornixViewModel) {
     // Return to primary Battery tab on back press from secondary tabs
     BackHandler(enabled = currentTab != AppTab.BATTERY) {
         currentTab = AppTab.BATTERY
+    }
+
+    // Attach to the paired keyboard whenever the app comes to the foreground (Bluetooth may have been off)
+    LifecycleStartEffect(viewModel) {
+        viewModel.connectBondedBle()
+        onStopOrDispose { }
+    }
+
+    // Ask for BLE permission on launch: without it a paired keyboard shows nothing
+    val startupBlePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        viewModel.connectBondedBle()
+    }
+    var askedBlePermission by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (!askedBlePermission && !viewModel.hasBlePermissions()) {
+            askedBlePermission = true
+            startupBlePermissionLauncher.launch(viewModel.requiredBlePermissions())
+        }
     }
 
     // BLE runtime permission launcher
