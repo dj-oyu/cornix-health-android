@@ -1,11 +1,13 @@
-<div align="center">
+# Cornix Monitor (Android)
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+分割キーボード **Cornix**（RMK / nRF52840, VID `0xE118` / PID `0x0001`）向けの Android コンパニオンアプリです。Kotlin + Jetpack Compose で構築されています。
 
-  <h1>Built with AI Studio</h2>
+## 主な機能
 
-  <p>The fastest path from prompt to production with Gemini.</p>
-
-  <a href="https://aistudio.google.com/apps">Start building</a>
-
-</div>
+- **デュアルバッテリー & アクティブレイヤー HUD**: 左右ハーフの残量をシアン（左）/ エメラルド（右）のリキッドゲージとニキシー管風 8 セグメントレイヤー表示で可視化。
+- **USB OTG Raw HID 接続 (`0xFF61:0x61`)**: 左右個別のバッテリー残量（% / mV）、0ms レイヤー切替通知、Tap Dance / Morse 状態、USB/BLE 出力切替、BT0〜BT2 プロファイル切替、LED 光量・試灯、左手ディスキュー補正に対応。
+- **BLE GATT 接続 (`0x180F` / `0x1812`)**: ペアリング済み・周辺の Cornix をスキャンして Battery Service (`0x2A19`) から残量を取得。Vial GATT サービスが利用可能な場合はテレメトリ・キーマップ読込にも対応。
+- **インタラクティブ分割キーマップビューア**: `firmware/vial.json` 準拠の物理レイアウト（カラムスタッガード・角度付き親指クラスター・左右ロータリーエンコーダー）で全 10 レイヤーを表示。
+  - **全体 / 左 / 右 ズーム切替**、**実機レイヤー自動連動**、**キー詳細インスペクター**（QMK コード・透過解決・Tap Dance・コンボ表示）
+  - **実機からのライブ Vial 読込**および **`.vil` ファイルインポート**対応
+- **カスタマイズ & 通知**: レイヤー名・カラー設定、BT スロット愛称、左右バッテリー低下ローカル通知を自動保存。

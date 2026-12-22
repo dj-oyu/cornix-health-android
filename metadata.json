@@ -1,0 +1,6 @@
+{
+  "name": "Cornix Monitor",
+  "description": "Cornix split keyboard companion app for real-time dual battery telemetry, active layer & Morse HUD, and interactive Vial keymap viewing over USB OTG and BLE.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
