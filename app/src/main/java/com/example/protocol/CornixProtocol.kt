@@ -81,8 +81,20 @@ object CornixProtocol {
     fun cmdSetCentralDelay(ms: Int): ByteArray =
         buildPacket(HEALTH_MAGIC, CMD_SET_CENTRAL_DELAY, ms.coerceIn(0, 20))
 
-    fun cmdSetLedConfig(brightness: Int, flags: Int, preview: Int = 0): ByteArray =
-        buildPacket(HEALTH_MAGIC, CMD_SET_LED_CONFIG, brightness.coerceIn(0, 100), flags and 0x07, preview)
+    /** @param chargeBrightness brightness of the charging lamp alone (health-0.16+), null keeps the keyboard's value */
+    fun cmdSetLedConfig(
+        brightness: Int,
+        flags: Int,
+        preview: Int = 0,
+        chargeBrightness: Int? = null,
+    ): ByteArray = buildPacket(
+        HEALTH_MAGIC,
+        CMD_SET_LED_CONFIG,
+        brightness.coerceIn(0, 100),
+        flags and 0x07,
+        preview,
+        chargeBrightness?.let { it.coerceIn(0, 100) + 1 } ?: 0,
+    )
 
     fun cmdViaGetLayerCount(): ByteArray = buildPacket(VIA_DYNAMIC_KEYMAP_GET_LAYER_COUNT)
 

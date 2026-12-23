@@ -19,6 +19,7 @@
     <string name="label_connection_status">接続ステータス</string>
     <string name="label_output_switcher">接続先・BTプロファイル切替</string>
     <string name="label_led_settings">LED ステータスランプ</string>
+    <string name="label_charge_lamp">充電ランプ (health-0.16 以降)</string>
     <string name="label_deskew_delay">左手ディスキュー補正</string>
     <string name="label_low_battery_alert">バッテリー低下通知</string>
     <string name="label_layer_customization">レイヤー名・カラー設定</string>
