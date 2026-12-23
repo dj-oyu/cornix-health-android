@@ -76,6 +76,7 @@ import com.example.ui.components.MiniLiquidHud
 import com.example.ui.theme.CornixColors
 import com.example.ui.theme.JetBrainsMonoFamily
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -92,6 +93,7 @@ fun BatteryDashboardScreen(
     onSwitchBtProfile: (Int) -> Unit,
     onSetCentralDelay: (Int) -> Unit,
     onSetLedBrightness: (Int) -> Unit,
+    onSetChargeBrightness: (Int) -> Unit,
     onToggleLedFlag: (Int) -> Unit,
     onPreviewLed: (Int) -> Unit,
     onJumpToLayerInKeymap: (Int) -> Unit,
@@ -359,6 +361,7 @@ fun BatteryDashboardScreen(
                     state = state,
                     onSetCentralDelay = onSetCentralDelay,
                     onSetLedBrightness = onSetLedBrightness,
+                    onSetChargeBrightness = onSetChargeBrightness,
                     onToggleLedFlag = onToggleLedFlag,
                     onPreviewLed = onPreviewLed,
                 )
@@ -832,16 +835,44 @@ private fun OutputAndBtProfileCard(
     }
 }
 
+/** Charging lamp brightness of the keyboard after power-on */
+private const val DEFAULT_CHARGE_BRIGHTNESS = 50
+
+@Composable
+private fun LedBrightnessSlider(
+    value: Int,
+    onChange: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Slider(
+        value = value.toFloat(),
+        onValueChange = { raw ->
+            val next = (raw / 5f).roundToInt() * 5
+            if (next != value) onChange(next)
+        },
+        modifier = modifier,
+        valueRange = 0f..100f,
+        steps = 19,
+        colors = SliderDefaults.colors(
+            thumbColor = CornixColors.LeftCyan,
+            activeTrackColor = CornixColors.LeftCyan,
+            inactiveTrackColor = CornixColors.PillOff,
+        ),
+    )
+}
+
 @Composable
 private fun HardwareControlsCard(
     state: CornixUiState,
     onSetCentralDelay: (Int) -> Unit,
     onSetLedBrightness: (Int) -> Unit,
+    onSetChargeBrightness: (Int) -> Unit,
     onToggleLedFlag: (Int) -> Unit,
     onPreviewLed: (Int) -> Unit,
 ) {
     val canControl = state.canSendHardwareCommands
     val ledBrightness = state.settings.ledBrightness
+    val chargeBrightness = state.settings.chargeBrightness ?: DEFAULT_CHARGE_BRIGHTNESS
     val ledFlags = state.settings.ledFlags
     val currentDelay = state.telemetry?.centralDelayMs ?: state.settings.centralDelayMs
 
@@ -884,17 +915,7 @@ private fun HardwareControlsCard(
                 )
             }
 
-            Slider(
-                value = ledBrightness.toFloat(),
-                onValueChange = { onSetLedBrightness((it / 5f).toInt() * 5) },
-                valueRange = 0f..100f,
-                steps = 19,
-                colors = SliderDefaults.colors(
-                    thumbColor = CornixColors.LeftCyan,
-                    activeTrackColor = CornixColors.LeftCyan,
-                    inactiveTrackColor = CornixColors.PillOff,
-                ),
-            )
+            LedBrightnessSlider(value = ledBrightness, onChange = onSetLedBrightness)
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -931,6 +952,30 @@ private fun HardwareControlsCard(
                     onClick = { onPreviewLed(2) },
                 )
             }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.label_charge_lamp),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = CornixColors.TextSecondary,
+                )
+                Text(
+                    text = "光量 $chargeBrightness%",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 12.sp,
+                    color = if (chargeBrightness > 0) CornixColors.UsbBlue else CornixColors.Muted,
+                )
+            }
+
+            LedBrightnessSlider(
+                value = chargeBrightness,
+                onChange = onSetChargeBrightness,
+                modifier = Modifier.testTag("charge_brightness_slider"),
+            )
 
             HorizontalDivider(color = CornixColors.CardBorder)
 

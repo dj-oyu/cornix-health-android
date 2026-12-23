@@ -322,6 +322,7 @@ private fun TabContent(
             onSwitchBtProfile = viewModel::switchBtProfile,
             onSetCentralDelay = viewModel::setCentralDelayMs,
             onSetLedBrightness = viewModel::setLedBrightness,
+            onSetChargeBrightness = viewModel::setChargeBrightness,
             onToggleLedFlag = viewModel::toggleLedFlag,
             onPreviewLed = viewModel::previewLed,
             onJumpToLayerInKeymap = onJumpToKeymapLayer,

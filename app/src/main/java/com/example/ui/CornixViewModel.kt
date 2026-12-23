@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -69,6 +70,9 @@ class CornixViewModel(application: Application) : AndroidViewModel(application) 
     private val _uiState = MutableStateFlow(CornixUiState())
     val uiState: StateFlow<CornixUiState> = _uiState.asStateFlow()
 
+    /** The keyboard forgets the charging lamp brightness on power-off, so it is sent once per BLE connection */
+    private var chargeLampSyncedOverBle = false
+
     init {
         usbManager.start()
         connectBondedBle()
@@ -109,6 +113,7 @@ class CornixViewModel(application: Application) : AndroidViewModel(application) 
                         lastCheckedAt = nowText(),
                     )
                 }
+                if (!ble.hasAppService) chargeLampSyncedOverBle = false
                 evaluateLowBattery()
             }
         }
@@ -127,6 +132,7 @@ class CornixViewModel(application: Application) : AndroidViewModel(application) 
                         lastCheckedAt = nowText(),
                     )
                 }
+                syncChargeLampOverBle()
                 evaluateLowBattery()
             }
         }
@@ -307,6 +313,32 @@ class CornixViewModel(application: Application) : AndroidViewModel(application) 
         dispatchHardwarePacket(CornixProtocol.cmdSetLedConfig(clamped, flags, preview = 0))
     }
 
+    fun setChargeBrightness(brightness: Int) {
+        val clamped = brightness.coerceIn(0, 100)
+        updateSettings { it.copy(chargeBrightness = clamped) }
+        dispatchHardwarePacket(chargeLampPacket(clamped))
+    }
+
+    /** Changes the charging lamp only: the packet repeats the other LED settings the keyboard has now. */
+    private fun chargeLampPacket(brightness: Int): ByteArray {
+        val st = _uiState.value
+        return CornixProtocol.cmdSetLedConfig(
+            brightness = st.telemetry?.ledBrightness ?: st.settings.ledBrightness,
+            flags = st.telemetry?.ledFlags ?: st.settings.ledFlags,
+            chargeBrightness = brightness,
+        )
+    }
+
+    private fun syncChargeLampOverBle() {
+        val st = _uiState.value
+        if (chargeLampSyncedOverBle || st.usbStatus.isHealthConnected || !st.bleStatus.hasAppService) return
+        chargeLampSyncedOverBle = true
+        viewModelScope.launch {
+            val brightness = settingsRepo.settingsFlow.first().chargeBrightness ?: return@launch
+            dispatchHardwarePacket(chargeLampPacket(brightness))
+        }
+    }
+
     fun toggleLedFlag(bit: Int) {
         val nextFlags = _uiState.value.settings.ledFlags xor bit
         val brightness = _uiState.value.settings.ledBrightness
@@ -379,10 +411,13 @@ class CornixViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun syncSavedHardwareConfig() {
-        val s = _uiState.value.settings
+    private suspend fun syncSavedHardwareConfig() {
+        // The UI state may still hold the defaults right after launch
+        val s = settingsRepo.settingsFlow.first()
         usbManager.sendCommand(CornixProtocol.cmdSetCentralDelay(s.centralDelayMs))
-        usbManager.sendCommand(CornixProtocol.cmdSetLedConfig(s.ledBrightness, s.ledFlags, preview = 0))
+        usbManager.sendCommand(
+            CornixProtocol.cmdSetLedConfig(s.ledBrightness, s.ledFlags, chargeBrightness = s.chargeBrightness),
+        )
     }
 
     private fun evaluateLowBattery() {

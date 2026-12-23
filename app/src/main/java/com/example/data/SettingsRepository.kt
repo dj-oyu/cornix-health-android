@@ -32,6 +32,7 @@ class SettingsRepository(private val context: Context) {
         val CENTRAL_DELAY_MS = intPreferencesKey("central_delay_ms")
         val LED_BRIGHTNESS = intPreferencesKey("led_brightness")
         val LED_FLAGS = intPreferencesKey("led_flags")
+        val CHARGE_BRIGHTNESS = intPreferencesKey("charge_brightness")
         fun btName(idx: Int) = stringPreferencesKey("bt_name_$idx")
         fun layerName(idx: Int) = stringPreferencesKey("layer_name_$idx")
         fun layerColor(idx: Int) = intPreferencesKey("layer_color_$idx")
@@ -48,6 +49,7 @@ class SettingsRepository(private val context: Context) {
             centralDelayMs = prefs[Keys.CENTRAL_DELAY_MS] ?: defaults.centralDelayMs,
             ledBrightness = prefs[Keys.LED_BRIGHTNESS] ?: defaults.ledBrightness,
             ledFlags = prefs[Keys.LED_FLAGS] ?: defaults.ledFlags,
+            chargeBrightness = prefs[Keys.CHARGE_BRIGHTNESS],
         )
     }
 
@@ -61,6 +63,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.CENTRAL_DELAY_MS] = settings.centralDelayMs.coerceIn(0, 20)
             prefs[Keys.LED_BRIGHTNESS] = settings.ledBrightness.coerceIn(0, 100)
             prefs[Keys.LED_FLAGS] = settings.ledFlags and 0x07
+            settings.chargeBrightness?.let { prefs[Keys.CHARGE_BRIGHTNESS] = it.coerceIn(0, 100) }
         }
     }
 

@@ -178,6 +178,8 @@ data class AppSettings(
     val centralDelayMs: Int = 5,
     val ledBrightness: Int = 50,
     val ledFlags: Int = 0x07,
+    /** Null until set in this app, so that connecting does not override what the PC app set */
+    val chargeBrightness: Int? = null,
 ) {
     fun layerDisplayName(layer: Int): String {
         val name = layerNames.getOrNull(layer)?.trim().orEmpty()
